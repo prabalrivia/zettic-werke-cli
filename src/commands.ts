@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 
+import { type Agent, AGENT_NAMES, AGENT_QUESTION, agentList, detectAgents, parseAgents, pickAgents, SKILLS_DIR } from "./agents/choice.js";
 import { claudeState, connectClaude, disconnectClaude } from "./agents/claude.js";
 import { CODEX_FILE, codexPath, codexTrusted, hasWerke, removeCodex, writeCodex } from "./agents/codex.js";
 import type { Ctx } from "./context.js";
@@ -16,7 +17,7 @@ import { normaliseServer, ServerClient, TokenRejected } from "./server.js";
 import { signInByCode } from "./signin.js";
 import { splitTags, validateTag, validateTags } from "./tags.js";
 import { startUpdateCheck } from "./update.js";
-import { adoptWerk, folderItems, listWerke, SKILLS, skillPath, tagsInUse, writeSkills } from "./werke.js";
+import { adoptWerk, folderItems, listWerke, removeSkills, SKILLS, skillExcludes, type SkillsDone, skillPath, tagsInUse, writeSkills } from "./werke.js";
 
 /** The CLI asks for every scope; the user can untick any but read on the approval page. */
 export const SCOPES = ["read", "werke", "connectors", "recommendations"];
@@ -25,10 +26,12 @@ const HELP = `zettic: set a project folder up for your Zettic werke
 
 Usage: zettic <command> [options]
 
-  zettic init [--server URL] [--tags a,b] [--no-claude] [--no-codex] [--no-skills]
-      Sign the folder in by code, write .zettic/werke.json and the werke skills, keep them out
-      of git, connect Claude Code and Codex, and sync the werke list. Asks for the server every
-      time unless --server is given. --tags adds to the folder's tags.
+  zettic init [--server URL] [--tags a,b] [--agent claude|codex] [--no-skills]
+      Sign the folder in by code, write .zettic/werke.json, set up the coding agent you pick
+      (its skills and its connection to the werke server), keep it all out of git, and sync
+      the werke list. Asks for the server every time unless --server is given, and for the
+      agent unless --agent is given (--agent claude --agent codex for both). --tags adds to
+      the folder's tags.
   zettic login [--new]          Sign the folder in again (the new token replaces the old one);
                                 --new gives a copied folder its own id and token.
   zettic logout                 Revoke the folder's token, forget it, remove the agents' entries.
@@ -38,8 +41,9 @@ Usage: zettic <command> [options]
   zettic adopt <werk id> [--tag TAG]
                                 Add one of the folder's tags to a werk (then sync).
   zettic sync                   Rewrite the werke list and refresh the werke skills.
-  zettic connect [--no-claude] [--no-codex]
-                                Write the Claude Code and Codex entries again (after a move).
+  zettic connect [--agent claude|codex]
+                                Set the folder's agents up again (after a move), or change
+                                them: --agent picks them anew; an agent left out is removed.
   zettic headers                For Claude Code: print the folder's authorization header.
   zettic mcp                    For Codex: the MCP bridge to the werke server.
   zettic --version              The version.
@@ -122,11 +126,11 @@ async function syncAfterChange(ctx: Ctx, root: string, file: FolderFile): Promis
   ctx.out(`The werke list holds ${count} werk${count === 1 ? "" : "e"} carrying ${file.tags.join(", ")}.`);
 }
 
-function excludePaths(opts: { codex: boolean; skills: boolean }): string[] {
+function excludePaths(agents: readonly Agent[], skills: boolean): string[] {
   return [
     ".zettic/",
-    ...(opts.codex ? [CODEX_FILE.split("\\").join("/")] : []),
-    ...(opts.skills ? SKILLS.map((s) => `.claude/skills/${s}/`) : []),
+    ...(agents.includes("codex") ? [CODEX_FILE.split("\\").join("/")] : []),
+    ...(skills ? agents.flatMap(skillExcludes) : []),
   ];
 }
 
@@ -135,8 +139,8 @@ async function keepOutOfGit(ctx: Ctx, root: string, paths: string[]): Promise<vo
   if (!done) ctx.out("Not a git repository: nothing was added to git's excludes.");
 }
 
-async function connectAgents(ctx: Ctx, root: string, server: string, opts: { claude: boolean; codex: boolean }): Promise<void> {
-  if (opts.claude) {
+async function connectAgents(ctx: Ctx, root: string, server: string, agents: readonly Agent[]): Promise<void> {
+  if (agents.includes("claude")) {
     const claude = await connectClaude(root, server, ctx.self, ctx.run);
     ctx.out(
       claude === "connected"
@@ -144,7 +148,7 @@ async function connectAgents(ctx: Ctx, root: string, server: string, opts: { cla
         : "Claude Code's `claude` command was not found: install Claude Code, then run `zettic connect` here.",
     );
   }
-  if (opts.codex) {
+  if (agents.includes("codex")) {
     if (await isTracked(root, CODEX_FILE, ctx.run)) {
       ctx.out(`Codex: ${CODEX_FILE} is tracked by git, so it was left alone. Untrack it, or add the werke server to Codex by hand.`);
     } else {
@@ -152,9 +156,76 @@ async function connectAgents(ctx: Ctx, root: string, server: string, opts: { cla
       ctx.out(`Codex: ${CODEX_FILE} starts the werke bridge. Codex reads it once you trust this project.`);
     }
   }
-  if (ctx.self.script.includes(`${"/"}_npx${"/"}`)) {
+  if (agents.length && ctx.self.script.includes(`${"/"}_npx${"/"}`)) {
     ctx.out("You ran zettic through npx: the agents call it from npm's cache, which npm may clean. For a lasting setup, `npm i -g @zettic/werke` and run `zettic connect`.");
   }
+}
+
+/** Takes an agent the folder no longer uses out: its connection and the skills this CLI wrote. */
+async function dropAgent(ctx: Ctx, root: string, agent: Agent): Promise<void> {
+  if (agent === "claude") {
+    if ((await disconnectClaude(root, ctx.run)) === "removed") ctx.out("Claude Code's werke server for this folder was removed.");
+  } else if (removeCodex(root)) {
+    ctx.out(`The werke server was removed from ${CODEX_FILE}.`);
+  }
+  const removed = await removeSkills(root, ctx.run, agent);
+  if (removed.length) ctx.out(`${AGENT_NAMES[agent]}'s werke skills were removed: ${removed.join(", ")}.`);
+}
+
+function tellSkills(ctx: Ctx, done: SkillsDone): void {
+  for (const agent of Object.keys(SKILLS_DIR) as Agent[]) {
+    const dir = SKILLS_DIR[agent];
+    const mine = done.written.filter((rel) => rel.startsWith(`${dir}/`) || rel.startsWith(`${dir}\\`));
+    if (mine.length) ctx.out(`Skills for ${AGENT_NAMES[agent]} in ${dir}/: ${SKILLS.filter((s) => mine.some((rel) => rel.includes(s))).join(", ")}.`);
+  }
+  for (const swap of done.replaced) ctx.out(`Replaced the older skill ${swap}.`);
+  if (done.skipped.length) ctx.out(`Left alone (tracked by git): ${done.skipped.join(", ")}.`);
+  if (done.missing.length) ctx.out(`The server does not offer: ${done.missing.join(", ")}.`);
+}
+
+/** Sets ``agents`` up in the folder (git excludes, skills, connection) and takes out any agent of
+ * ``previous`` no longer among them. Skills need a token; without one they are left for later. */
+async function setUpAgents(
+  ctx: Ctx,
+  root: string,
+  server: string,
+  agents: readonly Agent[],
+  previous: readonly Agent[],
+  opts: { skills: boolean; cred: FolderCredential | null; refreshOnly?: readonly Agent[] },
+): Promise<void> {
+  await keepOutOfGit(ctx, root, excludePaths(agents, opts.skills));
+  if (opts.skills && opts.cred) {
+    const api = client(ctx, opts.cred.server);
+    const refresh = agents.filter((a) => opts.refreshOnly?.includes(a));
+    const fresh = agents.filter((a) => !refresh.includes(a));
+    if (fresh.length) tellSkills(ctx, await writeSkills(api, opts.cred.token, root, ctx.run, fresh));
+    if (refresh.length) tellSkills(ctx, await writeSkills(api, opts.cred.token, root, ctx.run, refresh, { only: "present" }));
+  } else if (opts.skills) {
+    ctx.out("Not signed in, so no skills were written: run `zettic login`, then `zettic sync`.");
+  }
+  await connectAgents(ctx, root, server, agents);
+  for (const agent of previous.filter((a) => !agents.includes(a))) await dropAgent(ctx, root, agent);
+}
+
+/** The folder's coding agents: from --agent, else asked (Enter keeps the folder's), else the
+ * folder's own. */
+async function chooseAgents(ctx: Ctx, given: string[] | undefined, current: readonly Agent[]): Promise<Agent[]> {
+  if (given?.length) {
+    const agents = parseAgents(given);
+    if (!agents.length) throw new CliError("Give the coding agent with --agent claude or --agent codex.");
+    return agents;
+  }
+  if (!ctx.prompter.interactive) {
+    if (current.length) return [...current];
+    throw new CliError("Give the coding agent with --agent claude or --agent codex (both: --agent claude --agent codex).");
+  }
+  ctx.out(AGENT_QUESTION);
+  const keep = current.length ? `; Enter keeps ${agentList(current)}` : "";
+  const joined = await ask(ctx, `Pick 1 or 2 (1,2 for both${keep}): `, (answer) => {
+    if (!answer && current.length) return current.join(",");
+    return pickAgents(answer)?.join(",") ?? null;
+  });
+  return parseAgents([joined]);
 }
 
 async function ask(ctx: Ctx, question: string, accept: (answer: string) => string | null): Promise<string> {
@@ -177,24 +248,28 @@ async function init(args: string[], ctx: Ctx): Promise<void> {
   const { values } = parse(args, {
     server: { type: "string" },
     tags: { type: "string" },
-    "no-claude": { type: "boolean" },
-    "no-codex": { type: "boolean" },
+    agent: { type: "string", multiple: true },
     "no-skills": { type: "boolean" },
   });
   const root = ctx.cwd;
   const existing = readFolderFile(root) ?? { version: 2 as const, tags: [], werke: { synced_at: null, items: [] } };
   const given = values.tags !== undefined ? validateTags(splitTags([String(values.tags)])) : null;
+  const previous = existing.agents ?? detectAgents(root, ctx.env);
+  const givenAgents = values.agent as string[] | undefined;
   if (!ctx.prompter.interactive) {
     if (!values.server) throw new CliError("Give the server with --server <address>: setup asks for it every time, and there is no default.");
     if (!given?.length && !existing.tags.length) throw new CliError("Give the folder's tags with --tags a,b.");
+    if (!givenAgents?.length && !existing.agents?.length) {
+      throw new CliError("Give the coding agent with --agent claude or --agent codex (both: --agent claude --agent codex).");
+    }
   }
   // The server is asked every time, with no default.
   const server = values.server
     ? normaliseServer(String(values.server))
     : await ask(ctx, "Werke server address (the console's Coding agents card shows it): ", (a) => (a ? normaliseServer(a) : null));
-  const codex = !values["no-codex"];
+  const agents = await chooseAgents(ctx, givenAgents, existing.agents ?? []);
   const skills = !values["no-skills"];
-  await keepOutOfGit(ctx, root, excludePaths({ codex, skills }));
+  await keepOutOfGit(ctx, root, excludePaths(agents, skills));
 
   const file = { ...existing, id: existing.id ?? newFolderId(), server };
   let cred = getCredential(ctx.env, file.id);
@@ -225,15 +300,10 @@ async function init(args: string[], ctx: Ctx): Promise<void> {
     }).then((joined) => joined.split(","));
   }
   file.tags = tags;
+  file.agents = agents;
   writeFolderFile(root, file);
 
-  if (skills) {
-    const done = await writeSkills(client(ctx, server), cred.token, root, ctx.run);
-    if (done.written.length) ctx.out(`Skills for Claude Code: ${done.written.join(", ")} in .claude/skills/.`);
-    if (done.skipped.length) ctx.out(`Left alone (tracked by git): ${done.skipped.join(", ")}.`);
-    if (done.missing.length) ctx.out(`The server does not offer: ${done.missing.join(", ")}.`);
-  }
-  await connectAgents(ctx, root, server, { claude: !values["no-claude"], codex });
+  await setUpAgents(ctx, root, server, agents, previous, { skills, cred });
   try {
     const count = await syncList(ctx, root, file, cred, answer);
     ctx.out(`Done: ${root} is set up for the werke tagged ${tags.join(", ")} (${count} now).`);
@@ -294,22 +364,31 @@ async function status(args: string[], ctx: Ctx): Promise<void> {
   line("Tags", file.tags.join(", ") || "none: run `zettic tags add <tag>`");
   const count = file.werke.items.length;
   line("Werke", file.werke.synced_at ? `${count}, synced ${file.werke.synced_at}` : "not synced yet: run `zettic sync`");
-  const claude = claudeState(root, ctx.env);
-  line(
-    "Claude",
-    !claude
-      ? "unknown (Claude Code's settings were not found)"
-      : !claude.entry
-        ? "not connected here: run `zettic connect`"
-        : claude.trusted
-          ? "connected"
-          : "connected; open Claude Code here once and accept the trust dialog",
-  );
-  const codexText = existsSync(codexPath(root)) ? readFileSync(codexPath(root), "utf8") : "";
-  if (!hasWerke(codexText)) line("Codex", "not configured: run `zettic connect`");
-  else line("Codex", codexTrusted(root, ctx.env) === false ? "configured; trust this project in Codex so it reads .codex/config.toml" : "configured");
-  const present = SKILLS.filter((s) => existsSync(join(root, skillPath(s))));
-  line("Skills", present.length === SKILLS.length ? "all written" : `${present.length} of ${SKILLS.length} written: run \`zettic sync\``);
+  const agents = file.agents ?? detectAgents(root, ctx.env);
+  line("Agents", agents.length ? agentList(agents) : "none: run `zettic connect --agent claude` (or codex)");
+  if (agents.includes("claude")) {
+    const claude = claudeState(root, ctx.env);
+    line(
+      "Claude",
+      !claude
+        ? "unknown (Claude Code's settings were not found)"
+        : !claude.entry
+          ? "not connected here: run `zettic connect`"
+          : claude.trusted
+            ? "connected"
+            : "connected; open Claude Code here once and accept the trust dialog",
+    );
+  }
+  if (agents.includes("codex")) {
+    const codexText = existsSync(codexPath(root)) ? readFileSync(codexPath(root), "utf8") : "";
+    if (!hasWerke(codexText)) line("Codex", "not configured: run `zettic connect`");
+    else line("Codex", codexTrusted(root, ctx.env) === false ? "configured; trust this project in Codex so it reads .codex/config.toml" : "configured");
+  }
+  for (const agent of agents) {
+    const present = SKILLS.filter((s) => existsSync(join(root, skillPath(agent, s))));
+    const label = agents.length > 1 ? `Skills (${AGENT_NAMES[agent]})` : "Skills";
+    ctx.out(`${label}  ${present.length === SKILLS.length ? `all written in ${SKILLS_DIR[agent]}/` : `${present.length} of ${SKILLS.length} written: run \`zettic sync\``}`);
+  }
 }
 
 async function tags(args: string[], ctx: Ctx): Promise<void> {
@@ -367,19 +446,32 @@ async function sync(args: string[], ctx: Ctx): Promise<void> {
   parse(args, {});
   const { root, file } = requireFolder(ctx);
   const cred = requireCredential(ctx, root, file);
+  if (!file.agents) {
+    const found = detectAgents(root, ctx.env); // a CLI 0.1.0 folder: the agents it has
+    if (found.length) file.agents = found;
+  }
   const count = await syncList(ctx, root, file, cred);
-  const skills = await writeSkills(client(ctx, cred.server), cred.token, root, ctx.run, { only: "present" });
   ctx.out(`Synced: ${count} werk${count === 1 ? "" : "e"} carry ${file.tags.join(", ")}.`);
-  if (skills.written.length) ctx.out(`Skills refreshed: ${skills.written.join(", ")}.`);
+  const agents = file.agents ?? [];
+  if (agents.length) {
+    const done = await writeSkills(client(ctx, cred.server), cred.token, root, ctx.run, agents, { only: "present" });
+    // A renamed skill (CLI 0.1.0's) needs its new exclude line; the others are there already.
+    if (done.written.length) await keepOutOfGit(ctx, root, excludePaths(agents, true));
+    tellSkills(ctx, done);
+  }
 }
 
 async function connect(args: string[], ctx: Ctx): Promise<void> {
-  const { values } = parse(args, { "no-claude": { type: "boolean" }, "no-codex": { type: "boolean" } });
+  const { values } = parse(args, { agent: { type: "string", multiple: true }, "no-skills": { type: "boolean" } });
   const { root, file } = requireFolder(ctx);
   const server = requireServer(file);
-  const codex = !values["no-codex"];
-  if (codex) await keepOutOfGit(ctx, root, excludePaths({ codex, skills: false }));
-  await connectAgents(ctx, root, server, { claude: !values["no-claude"], codex });
+  const previous = file.agents ?? detectAgents(root, ctx.env);
+  const agents = await chooseAgents(ctx, values.agent as string[] | undefined, previous);
+  file.agents = agents;
+  writeFolderFile(root, file);
+  const cred = file.id ? getCredential(ctx.env, file.id) : null;
+  // An agent the folder had keeps its skills as they are (refreshed); a new one gets them.
+  await setUpAgents(ctx, root, server, agents, previous, { skills: !values["no-skills"], cred, refreshOnly: previous });
 }
 
 async function headers(args: string[], ctx: Ctx): Promise<void> {

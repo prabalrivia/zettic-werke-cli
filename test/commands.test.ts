@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
@@ -43,12 +43,12 @@ async function setUp(state: Parameters<typeof platformRoutes>[0] = { werke: stru
 async function initialised() {
   const s = await setUp();
   const ctx = makeCtx({ cwd: s.root, configDir: s.configDir });
-  expect(await run(["init", "--server", server!.url, "--tags", "curve,clinic"], ctx)).toBe(0);
+  expect(await run(["init", "--server", server!.url, "--tags", "curve,clinic", "--agent", "claude", "--agent", "codex"], ctx)).toBe(0);
   return { ...s, ctx };
 }
 
 describe("zettic init", () => {
-  it("signs in by code, writes the folder file and the skills, connects both agents, and syncs", async () => {
+  it("signs in by code, writes the folder file and the skills, connects both agents picked, and syncs", async () => {
     const { root, configDir, ctx } = await initialised();
     const file = readFolderFile(root)!;
     expect(file.server).toBe(server!.url);
@@ -68,9 +68,11 @@ describe("zettic init", () => {
     for (const path of files(root)) {
       expect(readFileSync(path, "utf8"), path).not.toContain("alice.secret-token");
     }
-    for (const name of ["zettic-werke", "werke-review", "werke-apply"]) {
+    for (const name of ["werke-author", "werke-review", "werke-apply-recommendation"]) {
       expect(readFileSync(join(root, ".claude", "skills", name, "SKILL.md"), "utf8")).toContain(`name: ${name}`);
+      expect(readFileSync(join(root, ".agents", "skills", name, "SKILL.md"), "utf8")).toContain(`name: ${name}`);
     }
+    expect(file.agents).toEqual(["claude", "codex"]);
     expect(readFileSync(join(root, ".codex", "config.toml"), "utf8")).toContain('args = ["/opt/zettic/dist/cli.js", "mcp"]');
     const claude = (ctx.run as ReturnType<typeof withFakeClaude>).claude;
     expect(claude.some((c) => c.args[1] === "add-json" && c.cwd === root)).toBe(true);
@@ -86,7 +88,7 @@ describe("zettic init", () => {
     writeFileSync(join(root, ".zettic", "werke.json"), '{"tag": "curve"}');
     const prompter = scripted(["", server!.url, "news"]);
     const ctx = makeCtx({ cwd: root, configDir, prompter });
-    expect(await run(["init", "--no-codex", "--no-skills"], ctx)).toBe(0);
+    expect(await run(["init", "--agent", "claude", "--no-skills"], ctx)).toBe(0);
     expect(prompter.asked[0]).toMatch(/server/i);
     expect(prompter.asked[1]).toMatch(/server/i); // an empty answer is asked again
     expect(prompter.asked[2]).toContain("curve"); // the folder's tag so far
@@ -100,25 +102,31 @@ describe("zettic init", () => {
     const { root, configDir } = await setUp();
     writeFolderFile(root, { version: 2, tags: ["clinic"], werke: { synced_at: null, items: [] } });
     const ctx = makeCtx({ cwd: root, configDir, prompter: scripted([server!.url, ""]) });
-    expect(await run(["init", "--no-codex", "--no-skills"], ctx)).toBe(0);
+    expect(await run(["init", "--agent", "claude", "--no-skills"], ctx)).toBe(0);
     expect(readFolderFile(root)!.tags).toEqual(["clinic"]);
   });
 
-  it("needs --server and --tags without a terminal", async () => {
+  it("needs --server, --tags and --agent without a terminal", async () => {
     const { root, configDir } = await setUp();
     const ctx = makeCtx({ cwd: root, configDir });
-    expect(await run(["init", "--tags", "curve"], ctx)).toBe(1);
+    expect(await run(["init", "--tags", "curve", "--agent", "claude"], ctx)).toBe(1);
     expect(ctx.errors.join("\n")).toContain("--server");
     const ctx2 = makeCtx({ cwd: root, configDir });
-    expect(await run(["init", "--server", server!.url], ctx2)).toBe(1);
+    expect(await run(["init", "--server", server!.url, "--agent", "claude"], ctx2)).toBe(1);
     expect(ctx2.errors.join("\n")).toContain("--tags");
+    const ctx3 = makeCtx({ cwd: root, configDir });
+    expect(await run(["init", "--server", server!.url, "--tags", "curve"], ctx3)).toBe(1);
+    expect(ctx3.errors.join("\n")).toContain("--agent claude or --agent codex");
+    const ctx4 = makeCtx({ cwd: root, configDir });
+    expect(await run(["init", "--server", server!.url, "--tags", "curve", "--agent", "cursor"], ctx4)).toBe(1);
+    expect(ctx4.errors.join("\n")).toContain("Unknown coding agent 'cursor'");
     expect(server!.requests.filter((r) => r.path === "/cli/device")).toHaveLength(0); // asked before any sign-in
   });
 
   it("stops with nothing issued when the code is denied", async () => {
     const { root, configDir } = await setUp({ werke: [], deny: true });
     const ctx = makeCtx({ cwd: root, configDir });
-    expect(await run(["init", "--server", server!.url, "--tags", "curve"], ctx)).toBe(1);
+    expect(await run(["init", "--server", server!.url, "--tags", "curve", "--agent", "claude"], ctx)).toBe(1);
     expect(ctx.errors.join("\n")).toMatch(/denied/);
     expect(existsSync(join(configDir, "credentials.json"))).toBe(false);
   });
@@ -133,7 +141,7 @@ describe("zettic init", () => {
   it("says how to connect Claude Code later when claude is missing", async () => {
     const { root, configDir } = await setUp();
     const ctx = makeCtx({ cwd: root, configDir, run: withFakeClaude({ missing: true }) });
-    expect(await run(["init", "--server", server!.url, "--tags", "curve"], ctx)).toBe(0);
+    expect(await run(["init", "--server", server!.url, "--tags", "curve", "--agent", "claude"], ctx)).toBe(0);
     expect(ctx.output.join("\n")).toContain("zettic connect");
   });
 
@@ -143,9 +151,106 @@ describe("zettic init", () => {
     writeFileSync(join(root, ".codex", "config.toml"), 'model = "o4"\n');
     await execRunner("git", ["add", ".codex/config.toml"], { cwd: root });
     const ctx = makeCtx({ cwd: root, configDir });
-    expect(await run(["init", "--server", server!.url, "--tags", "curve"], ctx)).toBe(0);
+    expect(await run(["init", "--server", server!.url, "--tags", "curve", "--agent", "codex"], ctx)).toBe(0);
     expect(readFileSync(join(root, ".codex", "config.toml"), "utf8")).toBe('model = "o4"\n');
     expect(ctx.output.join("\n")).toMatch(/tracked/);
+  });
+});
+
+describe("the coding agent", () => {
+  async function exclude(root: string): Promise<string> {
+    return readFileSync(join(root, ".git", "info", "exclude"), "utf8");
+  }
+
+  it("is asked for, and only the one picked gets skills and a connection", async () => {
+    const { root, configDir } = await setUp();
+    const prompter = scripted([server!.url, "2", "curve"]);
+    const ctx = makeCtx({ cwd: root, configDir, prompter });
+    expect(await run(["init"], ctx)).toBe(0);
+    expect(ctx.output.join("\n")).toContain("Which coding agent will you use in this folder?");
+    expect(prompter.asked[1]).toMatch(/Pick 1 or 2/);
+    expect(readFolderFile(root)!.agents).toEqual(["codex"]);
+    expect(existsSync(join(root, ".agents", "skills", "werke-review", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(root, ".codex", "config.toml"))).toBe(true);
+    expect(existsSync(join(root, ".claude"))).toBe(false);
+    const claude = (ctx.run as ReturnType<typeof withFakeClaude>).claude;
+    expect(claude.some((c) => c.args[1] === "add-json")).toBe(false);
+    const lines = await exclude(root);
+    expect(lines).toContain("/.agents/skills/werke-author/");
+    expect(lines).toContain("/.codex/config.toml");
+    expect(lines).not.toContain("/.claude/skills/");
+  });
+
+  it("can be Claude Code alone", async () => {
+    const { root, configDir } = await setUp();
+    const ctx = makeCtx({ cwd: root, configDir });
+    expect(await run(["init", "--server", server!.url, "--tags", "curve", "--agent", "claude-code"], ctx)).toBe(0);
+    expect(readFolderFile(root)!.agents).toEqual(["claude"]);
+    expect(existsSync(join(root, ".claude", "skills", "werke-apply-recommendation", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(root, ".codex"))).toBe(false);
+    expect(existsSync(join(root, ".agents"))).toBe(false);
+    expect(await exclude(root)).not.toContain(".codex");
+  });
+
+  it("changes with connect --agent: a new agent is set up, a dropped one taken out", async () => {
+    const { root, configDir, ctx: first } = await initialised();
+    const ctx = makeCtx({ cwd: root, configDir, run: first.run });
+    expect(await run(["connect", "--agent", "claude"], ctx)).toBe(0);
+    expect(readFolderFile(root)!.agents).toEqual(["claude"]);
+    expect(existsSync(join(root, ".codex", "config.toml"))).toBe(false);
+    expect(existsSync(join(root, ".agents", "skills", "werke-review"))).toBe(false);
+    expect(existsSync(join(root, ".claude", "skills", "werke-review", "SKILL.md"))).toBe(true);
+
+    const back = makeCtx({ cwd: root, configDir, run: first.run });
+    expect(await run(["connect", "--agent", "codex"], back)).toBe(0);
+    expect(readFolderFile(root)!.agents).toEqual(["codex"]);
+    expect(existsSync(join(root, ".agents", "skills", "werke-author", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(root, ".claude", "skills", "werke-review"))).toBe(false);
+    const claude = (first.run as ReturnType<typeof withFakeClaude>).claude;
+    expect(claude.at(-1)!.args.slice(0, 2)).toEqual(["mcp", "remove"]);
+    const status = await execRunner("git", ["status", "--porcelain", "--untracked-files=all"], { cwd: root });
+    expect(status.stdout).toBe("");
+  });
+
+  it("keeps a folder's agents when init runs again and none is given", async () => {
+    const { root, configDir, ctx: first } = await initialised();
+    const again = makeCtx({ cwd: root, configDir, run: first.run });
+    expect(await run(["init", "--server", server!.url, "--tags", "curve"], again)).toBe(0);
+    expect(readFolderFile(root)!.agents).toEqual(["claude", "codex"]);
+  });
+});
+
+describe("a folder set up by CLI 0.1.0", () => {
+  it("gets the launchers on sync: its old skills are replaced and its agents recorded", async () => {
+    const { root, configDir } = await initialised();
+    const file = readFolderFile(root)!;
+    delete file.agents;
+    writeFolderFile(root, file);
+    for (const dir of [".claude", ".agents"]) {
+      for (const [old, now] of [["zettic-werke", "werke-author"], ["werke-apply", "werke-apply-recommendation"]]) {
+        mkdirSync(join(root, dir, "skills", old), { recursive: true });
+        writeFileSync(join(root, dir, "skills", old, "SKILL.md"), `---\nname: ${old}\ndescription: the long guide\n---\n# old\n`);
+        rmSync(join(root, dir, "skills", now), { recursive: true });
+      }
+    }
+    const ctx = makeCtx({ cwd: root, configDir });
+    expect(await run(["sync"], ctx)).toBe(0);
+    expect(readFolderFile(root)!.agents).toEqual(["claude", "codex"]);
+    for (const dir of [".claude", ".agents"]) {
+      expect(existsSync(join(root, dir, "skills", "zettic-werke"))).toBe(false);
+      expect(existsSync(join(root, dir, "skills", "werke-apply"))).toBe(false);
+      expect(readFileSync(join(root, dir, "skills", "werke-author", "SKILL.md"), "utf8")).toContain("name: werke-author");
+      expect(existsSync(join(root, dir, "skills", "werke-apply-recommendation", "SKILL.md"))).toBe(true);
+    }
+    expect(ctx.output.join("\n")).toContain("Replaced the older skill .claude/skills/zettic-werke -> werke-author");
+  });
+
+  it("leaves a skill under an old name that this CLI did not write", async () => {
+    const { root, configDir } = await initialised();
+    mkdirSync(join(root, ".claude", "skills", "werke-apply"), { recursive: true });
+    writeFileSync(join(root, ".claude", "skills", "werke-apply", "SKILL.md"), "---\nname: my-own-apply\n---\n");
+    expect(await run(["sync"], makeCtx({ cwd: root, configDir }))).toBe(0);
+    expect(readFileSync(join(root, ".claude", "skills", "werke-apply", "SKILL.md"), "utf8")).toContain("my-own-apply");
   });
 });
 
@@ -218,9 +323,11 @@ describe("zettic tags, sync and adopt", () => {
     const { root, configDir, state } = await initialised();
     state.werke[2].tags = ["curve"];
     writeFileSync(join(root, ".claude", "skills", "werke-review", "SKILL.md"), "old");
+    writeFileSync(join(root, ".agents", "skills", "werke-review", "SKILL.md"), "old");
     expect(await run(["sync"], makeCtx({ cwd: root, configDir }))).toBe(0);
     expect(readFolderFile(root)!.werke.items.map((w) => w.id)).toEqual(["a1", "b2", "c3"]);
     expect(readFileSync(join(root, ".claude", "skills", "werke-review", "SKILL.md"), "utf8")).toContain("werke-review");
+    expect(readFileSync(join(root, ".agents", "skills", "werke-review", "SKILL.md"), "utf8")).toContain("werke-review");
   });
 });
 
@@ -233,6 +340,8 @@ describe("zettic status, login and logout", () => {
     expect(text).toContain(server!.url);
     expect(text).toContain("curve, clinic");
     expect(text).toMatch(/works/);
+    expect(text).toMatch(/Agents\s+Claude Code and Codex/);
+    expect(text).toContain("all written in .agents/skills/");
     state.revoked = ["alice.secret-token"];
     const later = makeCtx({ cwd: root, configDir });
     expect(await run(["status"], later)).toBe(0);

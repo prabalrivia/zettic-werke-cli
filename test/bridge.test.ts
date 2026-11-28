@@ -1,4 +1,4 @@
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { runBridge } from "../src/bridge.js";
@@ -72,4 +72,23 @@ describe("the bridge Codex starts", () => {
     const out = await bridge([JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })]);
     expect(out[0]).toMatchObject({ id: 3, error: { code: -32603 } });
   });
+
+  it("ends quietly when the agent stops reading (EPIPE), instead of crashing", async () => {
+    server = await fakeServer({
+      "POST /mcp": (_req, body, res) => json(res, 200, { jsonrpc: "2.0", id: JSON.parse(body).id, result: {} }),
+    });
+    const input = new PassThrough();
+    const output = new Writable({
+      write(_chunk, _enc, done) {
+        done(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      },
+    });
+    const logged: string[] = [];
+    const done = runBridge({ input, output, log: (l) => logged.push(l), server: server!.url, token: "tok", folder: "/work/site" });
+    input.write('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n');
+    input.write('{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n');
+    await expect(done).resolves.toBeUndefined();
+    expect(logged).toEqual([]);
+  });
 });
+

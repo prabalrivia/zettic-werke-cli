@@ -1,6 +1,6 @@
 {
   "name": "@zettic/werke",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Set a project folder up for your Zettic werke: sign in by code, a token per folder, the folder's tags and werke, Claude Code and Codex connected.",
   "license": "MIT",
   "repository": {

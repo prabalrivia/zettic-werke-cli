@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { CliError } from "../src/errors.js";
-import { findFolder, newFolderId, parseFolderFile, readFolderFile, writeFolderFile } from "../src/folder.js";
+import { findFolder, folderFilePath, newFolderId, parseFolderFile, readFolderFile, writeFolderFile } from "../src/folder.js";
 import { tempDir } from "./helpers.js";
 
 describe("the folder file", () => {
@@ -55,5 +55,14 @@ describe("the folder file", () => {
     mkdirSync(deep, { recursive: true });
     expect(findFolder(deep)).toBe(root);
     expect(findFolder(tempDir())).toBeNull();
+  });
+
+  it("keeps the folder's coding agents, and refuses one it does not know", () => {
+    const root = tempDir();
+    writeFolderFile(root, { version: 2, tags: ["a"], agents: ["codex"], werke: { synced_at: null, items: [] } });
+    expect(readFolderFile(root)!.agents).toEqual(["codex"]);
+    expect(JSON.parse(readFileSync(folderFilePath(root), "utf8")).agents).toEqual(["codex"]);
+    expect(parseFolderFile('{"tags": ["a"]}').agents).toBeUndefined();
+    expect(() => parseFolderFile('{"tags": ["a"], "agents": ["cursor"]}')).toThrow(/agents must be a list of claude and codex/);
   });
 });
