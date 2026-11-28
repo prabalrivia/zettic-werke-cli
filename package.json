@@ -1,0 +1,39 @@
+{
+  "name": "@zettic/werke",
+  "version": "0.1.0",
+  "description": "Set a project folder up for your Zettic werke: sign in by code, a token per folder, the folder's tags and werke, Claude Code and Codex connected.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prabalrivia/zettic-werke-cli.git"
+  },
+  "homepage": "https://github.com/prabalrivia/zettic-werke-cli#readme",
+  "bugs": {
+    "url": "https://github.com/prabalrivia/zettic-werke-cli/issues"
+  },
+  "type": "module",
+  "bin": {
+    "zettic": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "test": "vitest run",
+    "lint": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3",
+    "vitest": "5.0.3"
+  }
+}
