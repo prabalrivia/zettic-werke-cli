@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { AGENTS, type Agent } from "./agents/choice.js";
 import { CliError } from "./errors.js";
 import { writeAtomic } from "./fsutil.js";
 import { validateTag } from "./tags.js";
@@ -25,6 +26,8 @@ export interface FolderFile {
   id?: string;
   server?: string;
   tags: string[];
+  /** The coding agents the folder is set up for; absent in a CLI 0.1.0 folder. */
+  agents?: Agent[];
   werke: { synced_at: string | null; items: WerkItem[] };
 }
 
@@ -96,6 +99,12 @@ export function parseFolderFile(text: string): FolderFile {
   const werke = (data.werke ?? {}) as Record<string, unknown>;
   const items = Array.isArray(werke.items) ? werke.items.map(item) : [];
   const out: FolderFile = { version: 2, tags, werke: { synced_at: str(werke.synced_at), items } };
+  if (data.agents !== undefined) {
+    if (!Array.isArray(data.agents) || data.agents.some((a) => !AGENTS.includes(a as Agent))) {
+      throw bad(`agents must be a list of ${AGENTS.join(" and ")}`);
+    }
+    out.agents = AGENTS.filter((a) => (data.agents as unknown[]).includes(a));
+  }
   if (str(data.id)) out.id = String(data.id);
   if (str(data.server)) out.server = String(data.server);
   return out;
@@ -113,6 +122,7 @@ export function writeFolderFile(root: string, file: FolderFile): void {
     ...(file.id ? { id: file.id } : {}),
     ...(file.server ? { server: file.server } : {}),
     tags: file.tags,
+    ...(file.agents ? { agents: file.agents } : {}),
     werke: file.werke,
   };
   writeAtomic(folderFilePath(root), `${JSON.stringify(ordered, null, 2)}\n`);

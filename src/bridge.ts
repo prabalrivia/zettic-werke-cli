@@ -22,7 +22,19 @@ type Message = { id?: unknown; method?: string; result?: { protocolVersion?: unk
 export async function runBridge(opts: BridgeOptions): Promise<void> {
   const send = opts.fetch ?? fetch;
   let protocol: string | null = null;
-  const write = (message: unknown) => opts.output.write(`${JSON.stringify(message)}\n`);
+  const lines = createInterface({ input: opts.input, crlfDelay: Infinity });
+  // The agent that started the bridge may stop reading first (it quit): an EPIPE then ends the
+  // bridge quietly instead of crashing it with an unhandled 'error'.
+  let closed = false;
+  const onError = (error: NodeJS.ErrnoException) => {
+    closed = true;
+    lines.close();
+    if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") opts.log(`zettic mcp: ${error.message}`);
+  };
+  opts.output.on("error", onError);
+  const write = (message: unknown) => {
+    if (!closed) opts.output.write(`${JSON.stringify(message)}\n`);
+  };
   const fail = (id: unknown, code: number, message: string) => write({ jsonrpc: "2.0", id, error: { code, message } });
 
   async function forward(line: string): Promise<void> {
@@ -78,13 +90,17 @@ export async function runBridge(opts: BridgeOptions): Promise<void> {
   }
 
   const pending = new Set<Promise<void>>();
-  const lines = createInterface({ input: opts.input, crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line.trim()) continue;
-    const task: Promise<void> = forward(line).finally(() => pending.delete(task));
-    pending.add(task);
-    // initialize goes first and alone: later messages carry its protocol version
-    if (line.includes('"initialize"')) await task;
+  try {
+    for await (const line of lines) {
+      if (closed) break;
+      if (!line.trim()) continue;
+      const task: Promise<void> = forward(line).finally(() => pending.delete(task));
+      pending.add(task);
+      // initialize goes first and alone: later messages carry its protocol version
+      if (line.includes('"initialize"')) await task;
+    }
+    await Promise.all(pending);
+  } finally {
+    opts.output.off("error", onError);
   }
-  await Promise.all(pending);
 }

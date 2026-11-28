@@ -1,8 +1,8 @@
 # @zettic/werke
 
 Set a project folder up for your Zettic werke. One command signs the folder in by code,
-gives it its own MCP token, records which werke belong to it, and connects Claude Code and Codex.
-The token never goes into the folder.
+gives it its own MCP token, records which werke belong to it, and sets up the coding agent you
+use there: Claude Code, Codex, or both. The token never goes into the folder.
 
 ```sh
 npm i -g @zettic/werke     # or run any command with: npx @zettic/werke <command>
@@ -13,8 +13,24 @@ zettic init
 `zettic init` asks for the werke server every time; there is no default. The console's Coding
 agents card shows the whole command with your server's address (`--server`). It then shows a
 one-time code and an address. Open the address on any device, sign in to the console, check that
-the code matches, untick any scopes you don't want, and approve. Then pick the folder's tags. The
+the code matches, untick any scopes you don't want, and approve. It also asks which coding agent
+you use in the folder (`--agent claude`, `--agent codex`, or both), then the folder's tags. The
 werke carrying any of those tags are this folder's werke.
+
+## The skills
+
+Each agent gets three short skills. They start a job and fetch its procedure from the werke
+server (the `get_guide` tool), so the guides stay current and nothing long is copied into the
+folder:
+
+| Skill | When the agent uses it | Fetches |
+|---|---|---|
+| `werke-author` | Making, changing, testing or following a werk | `get_guide(guide='author')` |
+| `werke-review` | Reviewing, auditing or improving the folder's werke | `get_guide(guide='review')` |
+| `werke-apply-recommendation` | Applying, accepting or dismissing recommendations | `get_guide(guide='apply_recommendation')` |
+
+Claude Code reads them from `.claude/skills/`, Codex from `.agents/skills/`. A folder set up by
+0.1.0 had `zettic-werke` and `werke-apply`: `zettic sync` replaces them.
 
 ## Requirements
 
@@ -28,14 +44,14 @@ werke carrying any of those tags are this folder's werke.
 
 | Command | Does |
 |---|---|
-| `zettic init [--server URL] [--tags a,b] [--no-claude] [--no-codex] [--no-skills]` | Signs the folder in by code, writes the folder file and the werke skills, keeps them out of git, connects Claude Code and Codex, and syncs the werke list. `--tags` adds to the folder's tags. Without a terminal, `--server` and `--tags` are needed. |
+| `zettic init [--server URL] [--tags a,b] [--agent claude\|codex] [--no-skills]` | Signs the folder in by code, writes the folder file, sets up the coding agent picked (its skills and its connection), keeps them out of git, and syncs the werke list. `--agent` is repeatable (both: `--agent claude --agent codex`). `--tags` adds to the folder's tags. Without a terminal, `--server`, `--tags` and `--agent` are needed. |
 | `zettic login [--new]` | Signs the folder in again; the new token replaces the old one. `--new` gives a copied folder its own id and token. |
 | `zettic logout` | Revokes the folder's token, forgets it, and removes the agents' entries. The folder file stays. |
 | `zettic status` | Shows the server, whether the token still works, the tags, the last sync, and the agents' state. |
 | `zettic tags`, `zettic tags add <tag…> [--first]`, `zettic tags remove <tag…>` | Lists or changes the folder's tags, then syncs. |
 | `zettic adopt <werk id> [--tag TAG]` | Adds one of the folder's tags to an existing werk, keeping its other tags. |
-| `zettic sync` | Rewrites the werke list and refreshes the werke skills. |
-| `zettic connect [--no-claude] [--no-codex]` | Writes the Claude Code and Codex entries again, for example after moving the folder. |
+| `zettic sync` | Rewrites the werke list and refreshes the werke skills (replacing 0.1.0's). |
+| `zettic connect [--agent claude\|codex] [--no-skills]` | Sets the folder's agents up again, for example after moving the folder. With `--agent`, changes them: a new agent gets its skills and connection, one left out loses them. |
 | `zettic headers` | Run by Claude Code: prints the folder's `Authorization` header. |
 | `zettic mcp` | Run by Codex: a local MCP bridge to the werke server, adding the folder's token. |
 | `zettic --version`, `zettic --help` | Print the version or the help. |
@@ -44,11 +60,12 @@ werke carrying any of those tags are this folder's werke.
 
 | Where | What |
 |---|---|
-| `.zettic/werke.json` (in the folder) | The folder's id, its server, its tags, and the werke list (id, name, schedule, state, tags, last outcome) as of the last sync. No secret. |
-| `.claude/skills/{zettic-werke,werke-review,werke-apply}/SKILL.md` | The werke skills for Claude Code, from the server. |
-| `.codex/config.toml` (only its `[mcp_servers.werke]` table) | Starts `zettic mcp`. The rest of the file is kept. |
+| `.zettic/werke.json` (in the folder) | The folder's id, its server, its tags, its coding agents, and the werke list (id, name, schedule, state, tags, last outcome) as of the last sync. No secret. |
+| `.claude/skills/<skill>/SKILL.md` (Claude Code) | The three werke skills, from the server. |
+| `.agents/skills/<skill>/SKILL.md` (Codex) | The same three skills, where Codex reads a project's skills. |
+| `.codex/config.toml` (Codex; only its `[mcp_servers.werke]` table) | Starts `zettic mcp`. The rest of the file is kept. |
 | `.git/info/exclude` | The lines above, so git ignores them. Nothing is committed and no tracked file changes. |
-| Claude Code's local scope for the folder (`~/.claude.json`) | A `werke` HTTP server whose `headersHelper` runs `zettic headers`. |
+| Claude Code's local scope for the folder (`~/.claude.json`; Claude Code) | A `werke` HTTP server whose `headersHelper` runs `zettic headers`. |
 | `~/.config/zettic/credentials.json` (mode 0600) | Each folder's token, by folder id. |
 | `~/.config/zettic/update-check.json` | When the update check last ran. |
 

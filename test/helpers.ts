@@ -111,9 +111,12 @@ export function platformRoutes(state: {
       state.revoked = [...(state.revoked ?? []), token];
       res.writeHead(204).end();
     },
-    "GET /cli/skills/zettic-werke": (req, _b, res) => skill(req, res, "zettic-werke"),
-    "GET /cli/skills/werke-review": (req, _b, res) => skill(req, res, "werke-review"),
-    "GET /cli/skills/werke-apply": (req, _b, res) => skill(req, res, "werke-apply"),
+    ...Object.fromEntries(
+      ["werke-author", "werke-review", "werke-apply-recommendation", "zettic-werke", "werke-apply"].map((name) => [
+        `GET /cli/skills/${name}`,
+        (req: IncomingMessage, _b: string, res: ServerResponse) => skill(req, res, name),
+      ]),
+    ),
     "POST /mcp": (req, body, res) => {
       if (!authorised(req)) return json(res, 401, { error: "unauthorized" });
       const msg = JSON.parse(body);
